@@ -199,7 +199,7 @@ async fn fallback_404() -> (axum::http::StatusCode, Json<serde_json::Value>) {
 async fn get_history(Query(params): Query<HistoryQuery>) -> Json<serde_json::Value> {
     let hours = params.hours.unwrap_or(24);
     let hist_path =
-        r"C:\Users\lfcmn\OneDrive\Desktop\Proyects\girasol-dashboard\data\pv_historical.db";
+        r"C:\Users\lfcmn\OneDrive\Desktop\Projects\girasol-dashboard\data\pv_historical.db";
 
     let conn = match rusqlite::Connection::open(hist_path) {
         Ok(c) => c,

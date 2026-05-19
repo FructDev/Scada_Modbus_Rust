@@ -209,7 +209,7 @@ async fn main() {
     // 4. Initialize DB and Cache
     // Shared path for Girasol Dashboard
     let db_path =
-        r"C:\Users\lfcmn\OneDrive\Desktop\Proyects\girasol-dashboard\data\pv_14ps_live.db";
+        r"C:\Users\lfcmn\OneDrive\Desktop\Projects\girasol-dashboard\data\pv_14ps_live.db";
     let mut db = core::db::Database::new(db_path).expect("Failed to init DB");
 
     let cache = Arc::new(RwLock::new(core::state::DriverCache::default()));
@@ -238,7 +238,7 @@ async fn main() {
     // Background Retry Task
     tokio::spawn(async move {
         let retry_db_path =
-            r"C:\Users\lfcmn\OneDrive\Desktop\Proyects\girasol-dashboard\data\pv_14ps_live.db";
+            r"C:\Users\lfcmn\OneDrive\Desktop\Projects\girasol-dashboard\data\pv_14ps_live.db";
         // Each thread needs its own DB connection in SQLite
         let mut retry_db = match core::db::Database::new(retry_db_path) {
             Ok(db) => db,
@@ -301,7 +301,7 @@ async fn main() {
     tokio::spawn(async move {
         // Run historian writing to a dedicated pv_historical.db, flush every 5 minutes (300 seconds)
         let hist_path =
-            r"C:\Users\lfcmn\OneDrive\Desktop\Proyects\girasol-dashboard\data\pv_historical.db"
+            r"C:\Users\lfcmn\OneDrive\Desktop\Projects\girasol-dashboard\data\pv_historical.db"
                 .to_string();
         let actor = core::historian::HistorianActor::new(historian_rx, hist_path, 300);
         actor.run().await;
