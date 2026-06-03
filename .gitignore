@@ -8,6 +8,7 @@ Cargo.lock
 *.db
 *.db-shm
 *.db-wal
+*pv_14ps_live.db-wal
 
 # Config (puede contener IPs sensibles)
 config.toml
