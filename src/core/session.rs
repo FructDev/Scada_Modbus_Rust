@@ -3,7 +3,7 @@ use crate::core::types::{Outcome, Quality, RequestJob};
 use std::net::SocketAddr;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio_modbus::client::tcp;
-use tokio_modbus::client::{Context, Reader};
+use tokio_modbus::client::{Context, Reader, Writer};
 use tokio_modbus::prelude::*;
 
 pub enum SessionState {
@@ -168,6 +168,34 @@ impl GatewaySession {
             "Retry Loop Failed".to_string(),
             None,
         )
+    }
+
+    /// Escribe un único Holding Register (FC06). Usado por el control manual de trackers.
+    pub async fn write_register(&mut self, slave: u8, addr: u16, value: u16) -> Result<(), String> {
+        if let Err(reason) = self.ensure_connected().await {
+            return Err(reason);
+        }
+        let ctx = match &mut self.state {
+            SessionState::Connected(ctx) => ctx,
+            _ => return Err("Lost Connection".to_string()),
+        };
+        ctx.set_slave(tokio_modbus::Slave(slave));
+        let timeout_duration = Duration::from_millis(self.limits.request_timeout_ms);
+        let write_future = ctx.write_single_register(addr, value);
+        match tokio::time::timeout(timeout_duration, write_future).await {
+            Ok(Ok(_)) => {
+                println!("Write OK {} addr={} val={}", self.gateway_id, addr, value);
+                Ok(())
+            }
+            Ok(Err(e)) => {
+                self.handle_error(&e);
+                Err(format!("IO/Modbus: {}", e))
+            }
+            Err(_) => {
+                self.disconnect();
+                Err("Timeout".to_string())
+            }
+        }
     }
 
     pub fn disconnect(&mut self) {

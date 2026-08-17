@@ -70,6 +70,39 @@ pub struct UserConfig {
     pub groups: Vec<UserGroup>, // Define rules for groups
     pub limits: UserLimits,
     pub quality: UserQuality,
+    #[serde(default)]
+    pub database: UserDatabasePaths,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct UserDatabasePaths {
+    #[serde(default = "default_live_db_path")]
+    pub live_path: String,
+    #[serde(default = "default_historical_db_path")]
+    pub historical_path: String,
+}
+
+impl Default for UserDatabasePaths {
+    fn default() -> Self {
+        Self {
+            live_path: default_live_db_path(),
+            historical_path: default_historical_db_path(),
+        }
+    }
+}
+
+fn default_live_db_path() -> String {
+    r"C:\Users\lfcmn\OneDrive\Desktop\Projects\Scada\girasol-dashboard\data\pv_14ps_live.db".to_string()
+}
+
+fn default_historical_db_path() -> String {
+    r"C:\Users\lfcmn\OneDrive\Desktop\Projects\Scada\girasol-dashboard\data\pv_historical.db".to_string()
+}
+
+#[derive(Debug, Clone)]
+pub struct ResolvedDatabasePaths {
+    pub live: String,
+    pub historical: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -119,6 +152,15 @@ pub struct UserDeviceRange {
 }
 
 impl UserConfig {
+    pub fn resolved_database_paths(&self) -> ResolvedDatabasePaths {
+        ResolvedDatabasePaths {
+            live: std::env::var("SCADA_LIVE_DB_PATH")
+                .unwrap_or_else(|_| self.database.live_path.clone()),
+            historical: std::env::var("SCADA_HISTORICAL_DB_PATH")
+                .unwrap_or_else(|_| self.database.historical_path.clone()),
+        }
+    }
+
     pub fn to_runtime(self) -> DriverConfig {
         // Parse limits
         let limits = GatewayLimits {

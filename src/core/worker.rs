@@ -9,7 +9,14 @@ use tokio::time::{sleep, Duration, Instant};
 pub enum WorkerCommand {
     #[allow(dead_code)]
     Shutdown,
-    // Pause, Resume could be here
+    // Escritura Modbus (FC06) — usada por el control manual de trackers.
+    // El worker es el dueño único de la conexión, así que hay un solo "maestro" por PLC.
+    WriteRegister {
+        slave: u8,
+        addr: u16,
+        value: u16,
+        resp: tokio::sync::oneshot::Sender<Result<(), String>>,
+    },
 }
 
 struct GroupState {
@@ -78,12 +85,16 @@ impl GatewayWorker {
         println!("Worker started for {}", self.config.id);
 
         loop {
-            // 1. Check commands (non-blocking)
-            if let Ok(cmd) = self.cmd_rx.try_recv() {
+            // 1. Check commands (non-blocking) — incluye escrituras (control de trackers)
+            while let Ok(cmd) = self.cmd_rx.try_recv() {
                 match cmd {
                     WorkerCommand::Shutdown => {
                         println!("Worker {} shutting down", self.config.id);
-                        break;
+                        return;
+                    }
+                    WorkerCommand::WriteRegister { slave, addr, value, resp } => {
+                        let r = self.session.write_register(slave, addr, value).await;
+                        let _ = resp.send(r);
                     }
                 }
             }
@@ -153,9 +164,15 @@ impl GatewayWorker {
 
                 // Execute jobs
                 for job in jobs {
-                    // Check commands mid-burst?
-                    if let Ok(WorkerCommand::Shutdown) = self.cmd_rx.try_recv() {
-                        return; // Exit immediately
+                    // Atender comandos mid-burst (shutdown o escritura de control)
+                    if let Ok(cmd) = self.cmd_rx.try_recv() {
+                        match cmd {
+                            WorkerCommand::Shutdown => return,
+                            WorkerCommand::WriteRegister { slave, addr, value, resp } => {
+                                let r = self.session.write_register(slave, addr, value).await;
+                                let _ = resp.send(r);
+                            }
+                        }
                     }
 
                     // Execute
@@ -227,9 +244,16 @@ impl GatewayWorker {
                 tokio::select! {
                     _ = sleep(min_wait) => {},
                     cmd = self.cmd_rx.recv() => {
-                        if let Some(WorkerCommand::Shutdown) = cmd {
-                             tracing::info!("Worker {} shutting down", self.config.id);
-                             break;
+                        match cmd {
+                            Some(WorkerCommand::Shutdown) => {
+                                tracing::info!("Worker {} shutting down", self.config.id);
+                                break;
+                            }
+                            Some(WorkerCommand::WriteRegister { slave, addr, value, resp }) => {
+                                let r = self.session.write_register(slave, addr, value).await;
+                                let _ = resp.send(r);
+                            }
+                            None => {}
                         }
                     }
                 }

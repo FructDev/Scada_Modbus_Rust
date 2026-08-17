@@ -7,8 +7,43 @@ pub fn parse(parser_type: &str, data: &[u16], gateway_id: &str) -> serde_json::V
         "scb_18_strings" => parse_18_strings(data),
         "meteo_full" => parse_meteo(data, gateway_id),
         "ppc_read" => parse_ppc(data),
+        "tracker" => parse_tracker(data),
         _ => json!({"raw": data}),
     }
+}
+
+// Decodifica el bloque de un PLC "Controlador 6X" (registros 36..158, leídos en un solo bloque).
+// Por tracker N (1..6): base = (N-1)*22 dentro del bloque -> Setpoint, Posición(+5), Manual SP(+8),
+// Auto/Manual(+11, 0=Auto 1=Manual), Alarma(+12, bitfield). Los ángulos son i16 con signo (-52..+52).
+fn parse_tracker(data: &[u16]) -> serde_json::Value {
+    let mut trackers = Vec::new();
+    for n in 0..6 {
+        let base = n * 22;
+        if base + 12 >= data.len() {
+            break;
+        }
+        let setpoint = data[base] as i16;
+        let position = data[base + 4] as i16; // reg base+4 = posición real (verificado en campo)
+        let manual_sp = data[base + 8] as i16;
+        let mode = data[base + 11];
+        let alarm = data[base + 12];
+        trackers.push(json!({
+            "idx": n + 1,
+            "setpoint": setpoint,
+            "position": position,
+            "manual_sp": manual_sp,
+            "mode": mode,
+            "raw_alarm": alarm,
+            "has_alarm": alarm != 0,
+            "alarms": {
+                "not_at_setpoint": (alarm & 1) != 0,
+                "encoder_error": (alarm & 2) != 0,
+                "motor_lockout": (alarm & 4) != 0,
+                "motor_on_too_long": (alarm & 256) != 0
+            }
+        }));
+    }
+    json!({ "trackers": trackers })
 }
 
 fn parse_ppc(data: &[u16]) -> serde_json::Value {
@@ -230,4 +265,48 @@ fn parse_18_strings(data: &[u16]) -> serde_json::Value {
     json!({
         "values": data
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse;
+
+    #[test]
+    fn parses_scb_registers_without_applying_hidden_scaling() {
+        let mut registers = vec![345, 1320];
+        registers.extend([810_u16; 18]);
+
+        let value = parse("scb", &registers, "PS1");
+        assert_eq!(value["temp_raw"], 345);
+        assert_eq!(value["voltage_raw"], 1320);
+        assert_eq!(value["currents"].as_array().unwrap().len(), 18);
+        assert_eq!(value["currents"][0], 810);
+    }
+
+    #[test]
+    fn parses_tracker_position_from_field_verified_offset() {
+        let mut registers = vec![0_u16; 123];
+        registers[0] = (-4234_i16) as u16;
+        registers[4] = 1750;
+        registers[8] = (-1200_i16) as u16;
+        registers[11] = 1;
+        registers[12] = 2 | 256;
+
+        let value = parse("tracker", &registers, "TRK_PS1");
+        let first = &value["trackers"][0];
+        assert_eq!(first["setpoint"], -4234);
+        assert_eq!(first["position"], 1750);
+        assert_eq!(first["manual_sp"], -1200);
+        assert_eq!(first["mode"], 1);
+        assert_eq!(first["alarms"]["encoder_error"], true);
+        assert_eq!(first["alarms"]["motor_on_too_long"], true);
+        assert_eq!(first["alarms"]["not_at_setpoint"], false);
+    }
+
+    #[test]
+    fn tracker_parser_returns_only_complete_tracker_blocks() {
+        let registers = vec![0_u16; 35];
+        let value = parse("tracker", &registers, "TRK_PS1");
+        assert_eq!(value["trackers"].as_array().unwrap().len(), 2);
+    }
 }

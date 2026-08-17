@@ -43,7 +43,11 @@ async fn main() {
         }
     };
 
+    let database_paths = user_config.resolved_database_paths();
     let config = user_config.to_runtime();
+
+    tracing::info!("Live database: {}", database_paths.live);
+    tracing::info!("Historical database: {}", database_paths.historical);
 
     println!(
         "Loaded configuration for {} gateways.",
@@ -208,9 +212,10 @@ async fn main() {
 
     // 4. Initialize DB and Cache
     // Shared path for Girasol Dashboard
-    let db_path =
-        r"C:\Users\lfcmn\OneDrive\Desktop\Projects\girasol-dashboard\data\pv_14ps_live.db";
-    let mut db = core::db::Database::new(db_path).expect("Failed to init DB");
+    let mut db = core::db::Database::new(&database_paths.live).expect("Failed to init DB");
+    if let Err(e) = db.start_driver_heartbeat() {
+        tracing::error!("Failed to initialize driver heartbeat: {}", e);
+    }
 
     let cache = Arc::new(RwLock::new(core::state::DriverCache::default()));
     let cache_for_api = cache.clone();
@@ -224,8 +229,17 @@ async fn main() {
     let sse_tx_clone = sse_tx.clone();
 
     // Spawn API
+    let workers_for_api = active_workers.clone();
+    let historical_path_for_api = database_paths.historical.clone();
     tokio::spawn(async move {
-        core::api::start_api(cache_for_api, ctx_for_api, sse_tx_clone, 3030).await;
+        core::api::start_api(
+            cache_for_api,
+            ctx_for_api,
+            sse_tx_clone,
+            workers_for_api,
+            historical_path_for_api,
+            3030,
+        ).await;
     });
 
     // --- FASE 2: STORE & FORWARD (DB Resilience) ---
@@ -234,13 +248,12 @@ async fn main() {
         Arc::new(std::sync::Mutex::new(Vec::new()));
 
     let cache_for_retry = write_ahead_cache.clone();
+    let retry_db_path = database_paths.live.clone();
 
     // Background Retry Task
     tokio::spawn(async move {
-        let retry_db_path =
-            r"C:\Users\lfcmn\OneDrive\Desktop\Projects\girasol-dashboard\data\pv_14ps_live.db";
         // Each thread needs its own DB connection in SQLite
-        let mut retry_db = match core::db::Database::new(retry_db_path) {
+        let mut retry_db = match core::db::Database::new(&retry_db_path) {
             Ok(db) => db,
             Err(e) => {
                 tracing::error!("Retry Task: Failed to open DB: {}", e);
@@ -298,11 +311,9 @@ async fn main() {
     // --- FASE 5: HISTORIAN (Rollups) ---
     // Create channel for historian
     let (historian_tx, historian_rx) = mpsc::channel::<(Outcome, serde_json::Value)>(5000);
+    let hist_path = database_paths.historical.clone();
     tokio::spawn(async move {
         // Run historian writing to a dedicated pv_historical.db, flush every 5 minutes (300 seconds)
-        let hist_path =
-            r"C:\Users\lfcmn\OneDrive\Desktop\Projects\girasol-dashboard\data\pv_historical.db"
-                .to_string();
         let actor = core::historian::HistorianActor::new(historian_rx, hist_path, 300);
         actor.run().await;
     });
@@ -326,6 +337,12 @@ async fn main() {
     const BATCH_SIZE: usize = 50;
     const BATCH_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(500);
 
+    // Heartbeat independiente del deadband: se consolida como máximo cada 5 segundos.
+    let mut latest_gateway_heartbeats: std::collections::HashMap<String, Outcome> =
+        std::collections::HashMap::new();
+    let mut last_heartbeat_flush = tokio::time::Instant::now();
+    const HEARTBEAT_INTERVAL: std::time::Duration = std::time::Duration::from_secs(5);
+
     // --- FASE 6: CONTEXT ENGINE (CLIMA & CURTAILMENT) ---
     // Moved to early initialization to pass to API
 
@@ -337,6 +354,9 @@ async fn main() {
             res = rx.recv() => {
                 match res {
                     Some(outcome) => {
+                        // Guardamos la calidad de transporte original antes del debounce de estado.
+                        latest_gateway_heartbeats
+                            .insert(outcome.gateway_id.clone(), outcome.clone());
                         let key = (outcome.gateway_id.clone(), outcome.mid, outcome.block_id.clone());
                         let prev_qual = last_states.get(&key).cloned();
 
@@ -485,6 +505,25 @@ async fn main() {
                                 "data": parsed_val
                             });
                             let _ = sse_tx.send(msg.to_string());
+                        } else if outcome.block_id == "TRACKER_MAIN" && outcome.quality == Quality::Good {
+                            // Seguidores solares: persistir cada tracker (tabla aislada) y emitir por SSE
+                            if let Some(arr) = parsed_val.get("trackers").and_then(|v| v.as_array()) {
+                                for t in arr {
+                                    let idx = t.get("idx").and_then(|v| v.as_i64()).unwrap_or(0);
+                                    let sp = t.get("setpoint").and_then(|v| v.as_i64()).unwrap_or(0);
+                                    let pos = t.get("position").and_then(|v| v.as_i64()).unwrap_or(0);
+                                    let msp = t.get("manual_sp").and_then(|v| v.as_i64()).unwrap_or(0);
+                                    let mode = t.get("mode").and_then(|v| v.as_i64()).unwrap_or(0);
+                                    let alarm = t.get("raw_alarm").and_then(|v| v.as_i64()).unwrap_or(0);
+                                    let _ = db.upsert_tracker(&outcome.gateway_id, idx, sp, pos, msp, mode, alarm);
+                                }
+                            }
+                            let msg = serde_json::json!({
+                                "type": "tracker",
+                                "gateway_id": outcome.gateway_id,
+                                "data": parsed_val
+                            });
+                            let _ = sse_tx.send(msg.to_string());
                         }
 
                         if !parsed_val.is_null() && outcome.quality == Quality::Good {
@@ -532,6 +571,14 @@ async fn main() {
                                 batch_buffer.clear();
                             }
                         }
+
+                        if last_heartbeat_flush.elapsed() >= HEARTBEAT_INTERVAL {
+                            match db.flush_heartbeats(&latest_gateway_heartbeats) {
+                                Ok(()) => latest_gateway_heartbeats.clear(),
+                                Err(e) => tracing::warn!("Heartbeat flush failed: {}", e),
+                            }
+                            last_heartbeat_flush = tokio::time::Instant::now();
+                        }
                     }
                     None => {
                         if !batch_buffer.is_empty() {
@@ -556,6 +603,13 @@ async fn main() {
                     } else {
                         batch_buffer.clear();
                     }
+                }
+                if last_heartbeat_flush.elapsed() >= HEARTBEAT_INTERVAL {
+                    match db.flush_heartbeats(&latest_gateway_heartbeats) {
+                        Ok(()) => latest_gateway_heartbeats.clear(),
+                        Err(e) => tracing::warn!("Heartbeat flush failed: {}", e),
+                    }
+                    last_heartbeat_flush = tokio::time::Instant::now();
                 }
             }
         }

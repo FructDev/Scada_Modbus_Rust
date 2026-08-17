@@ -60,3 +60,26 @@ pub fn get_logical_mapping(gateway: &str, mid: u8) -> (u8, u8) {
     // Default fallback layout
     (1, mid)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::get_logical_mapping;
+
+    #[test]
+    fn maps_ps1_physical_ids_to_confirmed_logical_layout() {
+        assert_eq!(get_logical_mapping("PS1", 1), (1, 1));
+        assert_eq!(get_logical_mapping("PS1", 18), (1, 18));
+        assert_eq!(get_logical_mapping("PS1", 19), (2, 11));
+        assert_eq!(get_logical_mapping("PS1", 26), (2, 18));
+        assert_eq!(get_logical_mapping("PS1", 27), (2, 1));
+        assert_eq!(get_logical_mapping("PS1", 36), (2, 10));
+    }
+
+    #[test]
+    fn keeps_non_ps1_physical_mapping_for_dashboard_normalization() {
+        assert_eq!(get_logical_mapping("PS2", 1), (1, 1));
+        assert_eq!(get_logical_mapping("PS2", 18), (1, 18));
+        assert_eq!(get_logical_mapping("PS2", 19), (1, 19));
+        assert_eq!(get_logical_mapping("PS14", 36), (1, 36));
+    }
+}
